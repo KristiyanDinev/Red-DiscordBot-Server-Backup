@@ -1,10 +1,10 @@
 {
   "name": "ServerBackup",
-  "short": "Back up and restore server roles, channels and settings.",
-  "description": "Exports a server's structure to JSON and merges it back without deleting anything.",
+  "short": "Back up and restore server roles, channels, settings, emojis and stickers.",
+  "description": "Exports a server's structure and media (roles with icons/gradients, channels with forum tags/defaults, settings, custom emojis and stickers) to a .zip archive and restores it.",
   "install_msg": "Load with [p]load serverbackup. For slash commands: [p]slash enablecog serverbackup, then [p]slash sync. Restoring requires the bot to have Administrator.",
   "author": ["KristiyanDinev"],
-  "tags": ["backup", "restore", "roles", "channels", "admin"],
+  "tags": ["backup", "restore", "roles", "channels", "emojis", "stickers", "admin"],
   "requirements": [],
   "min_bot_version": "3.5.26",
   "min_python_version": [3, 10, 0],

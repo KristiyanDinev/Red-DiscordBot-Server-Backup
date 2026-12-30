@@ -1,16 +1,21 @@
-"""Restore a :class:`GuildBackup` into a guild as a non-destructive merge.
+"""Restore a :class:`PrimaryBackup` or :class:`MediaPartBackup` into a guild.
 
 Rules:
-* Nothing is ever deleted.
-* Roles match by name; channels match by name, type and category.
-* Matches are updated only where they differ, so re-running is safe.
-* Role overwrites from the backup win; other existing overwrites are kept.
+* Roles and channels are merged non-destructively (never deleted); matches are
+  updated only where they differ.
+* Existing custom emojis, stickers, and matched forum/media tags are deleted
+  and recreated from scratch on a primary restore (unless ``include_media=False``
+  or the backup has no media/forum settings).
+* Continuation media parts (parts 2..N of a split backup) never delete anything
+  and skip items already present by name, so they are safe to re-run.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
+import io
 import logging
 import random
 from collections.abc import Awaitable, Callable, Sequence
@@ -20,7 +25,21 @@ from typing import Any, TypeVar, cast
 import aiohttp
 import discord
 
-from .schema import Channel, GuildBackup, Role, decode_image
+from .schema import (
+    STICKER_FORMAT_TO_EXT,
+    BackupArchive,
+    Channel,
+    DeferredForumEmoji,
+    DeferredRoleIcon,
+    EmojiItem,
+    EmojiRef,
+    GuildBackup,
+    MediaPart,
+    MediaPartBackup,
+    PrimaryBackup,
+    Role,
+    StickerItem,
+)
 
 log = logging.getLogger("red.serverbackup.importer")
 T = TypeVar("T")
@@ -62,18 +81,23 @@ class RestoreStopped(Exception):
 class RestoreSummary:
     created: list[str] = field(default_factory=list)
     updated: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    next_step: str | None = None
 
     def counts(self) -> str:
         return (
             f"Created: {len(self.created)} | Updated: {len(self.updated)} | "
-            f"Skipped: {len(self.skipped)} | Failed: {len(self.failed)}"
+            f"Deleted: {len(self.deleted)} | Skipped: {len(self.skipped)} | "
+            f"Failed: {len(self.failed)}"
         )
 
     def report(self) -> str:
         sections = [self.counts()]
-        for title in ("failed", "skipped", "updated", "created"):
+        if self.next_step:
+            sections.append(f"\nNEXT STEP\n- {self.next_step}")
+        for title in ("failed", "deleted", "skipped", "updated", "created"):
             entries: list[str] = getattr(self, title)
             if entries:
                 sections.append(f"\n{title.upper()}\n" + "\n".join(f"- {e}" for e in entries))
@@ -138,8 +162,13 @@ def describe_error(exc: BaseException) -> str:
     if isinstance(exc, discord.HTTPException):
         hints = {
             30005: "server role limit reached",
+            30008: "server emoji limit reached",
             30013: "server channel limit reached",
+            30018: "animated emoji limit reached",
+            30039: "server sticker limit reached",
             50013: "missing permissions or role hierarchy",
+            50035: "invalid value or unsupported setting",
+            50046: "unsupported sticker or image format",
             60003: "the bot owner's account needs 2FA enabled",
         }
         detail = hints.get(exc.code, " ".join((exc.text or "").split())[:200])
@@ -195,8 +224,59 @@ def match_channels(
     return matches
 
 
-def build_preview(backup: GuildBackup, guild: discord.Guild, invoker: discord.Member) -> str:
+def build_preview(
+    archive: BackupArchive,
+    guild: discord.Guild,
+    invoker: discord.Member,
+    *,
+    include_media: bool = True,
+) -> str:
     """Human-readable dry run shown before the user confirms. Mutates nothing."""
+    if isinstance(archive, MediaPartBackup):
+        return _build_media_part_preview(archive.part, guild, include_media=include_media)
+    return _build_primary_preview(archive, guild, invoker, include_media=include_media)
+
+
+def _build_media_part_preview(
+    part: MediaPart, guild: discord.Guild, *, include_media: bool
+) -> str:
+    source = discord.utils.escape_markdown(part.guild_name)
+    lines: list[str] = [
+        f"📦 **Continuation Media Pack (Part {part.part} of {part.total_parts})**",
+        f"**Source:** {source}, exported {part.exported_at:%Y-%m-%d %H:%M} UTC",
+    ]
+    if include_media:
+        lines.append(
+            f"**Emojis in this part:** {len(part.emojis)} (slots: {guild.emoji_limit} static / "
+            f"{guild.emoji_limit} animated)\n"
+            f"**Stickers in this part:** {len(part.stickers)} (slots: {guild.sticker_limit})"
+        )
+    else:
+        lines.append(
+            "**Emojis & stickers:** skipped (`include_media=False`)."
+        )
+    extras: list[str] = []
+    if part.role_icons:
+        extras.append(f"{len(part.role_icons)} overflow role icon(s)")
+    if part.deferred_forum_emojis:
+        extras.append(f"{len(part.deferred_forum_emojis)} forum emoji link(s)")
+    if extras:
+        lines.append(f"**Additional updates:** {', '.join(extras)}")
+    lines.append(
+        "This is a continuation part: **nothing will be deleted**. "
+        "Existing emojis or stickers with the same name are skipped."
+    )
+    return "\n\n".join(lines)
+
+
+def _build_primary_preview(
+    archive: PrimaryBackup,
+    guild: discord.Guild,
+    invoker: discord.Member,
+    *,
+    include_media: bool,
+) -> str:
+    backup = archive.backup
     community = "COMMUNITY" in guild.features
     roles = match_roles(backup.roles, list(guild.roles))
     live = list(guild.channels)
@@ -217,6 +297,27 @@ def build_preview(backup: GuildBackup, guild: discord.Guild, invoker: discord.Me
             "will be skipped. To keep them, cancel, enable Community in Server Settings, "
             "and run the restore again."
         )
+
+    will_wipe_media = backup.media_included and include_media
+    matched_forums_with_settings = sum(
+        1
+        for c in backup.channels
+        if c.forum_settings is not None
+        and c.ref in channels
+        and channels[c.ref].type.name in ("forum", "media")
+    )
+    destructive_targets: list[str] = []
+    if will_wipe_media:
+        destructive_targets.append("custom emojis and stickers")
+    if matched_forums_with_settings:
+        destructive_targets.append(f"tags on {matched_forums_with_settings} matched forum/media channel(s)")
+    if destructive_targets:
+        lines.append(
+            f"⚠️ **Recreated from scratch:** Existing {' and '.join(destructive_targets)} in this "
+            "server will be **deleted first and recreated from the backup**. "
+            "Roles and channels are never deleted."
+        )
+
     elevated = [
         r.name
         for r in backup.roles
@@ -229,73 +330,109 @@ def build_preview(backup: GuildBackup, guild: discord.Guild, invoker: discord.Me
     if invoker.id != guild.owner_id:
         lines.append("Roles at or above your highest role will not be changed.")
 
+    notes: list[str] = []
+    gradient_count = sum(1 for r in backup.roles if r.secondary_color is not None)
+    icon_count = sum(1 for r in backup.roles if r.icon_unicode or r.icon_asset)
+    if gradient_count and "ENHANCED_ROLE_COLORS" not in guild.features:
+        notes.append(f"{gradient_count} role gradient(s) will fall back to primary color (missing perk)")
+    if icon_count and "ROLE_ICONS" not in guild.features:
+        notes.append(f"{icon_count} role icon(s) will be skipped (needs Boost Tier 2 / ROLE_ICONS)")
+    if notes:
+        lines.append("ℹ️ " + "; ".join(notes) + ".")
+
+    if backup.total_parts > 1:
+        lines.append(
+            f"📦 **Multi-part backup (Part 1 of {backup.total_parts}):** "
+            f"After this finishes, run `/backup-restore` on Parts 2–{backup.total_parts} in order."
+        )
+
     source = discord.utils.escape_markdown(backup.metadata.guild_name)
-    lines.append(
-        f"**Source:** {source}, exported {backup.metadata.exported_at:%Y-%m-%d %H:%M} UTC\n"
-        f"**Roles:** {new_roles} to create, {len(custom_roles) - new_roles} matched by name\n"
+    legacy_tag = " (legacy v1.0)" if archive.legacy_v1 else ""
+    forum_channels = sum(1 for c in backup.channels if c.forum_settings is not None)
+
+    summary_lines = [
+        f"**Source:** {source}{legacy_tag}, exported {backup.metadata.exported_at:%Y-%m-%d %H:%M} UTC",
+        f"**Roles:** {new_roles} to create, {len(custom_roles) - new_roles} matched by name",
         f"**Channels and categories:** {total_channels - matched_channels} to create, "
-        f"{matched_channels} matched\n"
-        "Matched items, @everyone and server settings are **overwritten** with backup values. "
-        "Nothing is deleted. Member-specific overwrites are not in backups."
+        f"{matched_channels} matched"
+        + (f" ({forum_channels} forum/media with tags & defaults)" if forum_channels else ""),
+    ]
+
+    if will_wipe_media:
+        live_emojis = sum(1 for e in guild.emojis if not e.managed)
+        live_stickers = len(guild.stickers)
+        summary_lines.append(
+            f"**Emojis:** {live_emojis} existing to delete, {len(backup.emojis)} to create in this part "
+            f"(slots: {guild.emoji_limit} static / {guild.emoji_limit} animated)"
+        )
+        summary_lines.append(
+            f"**Stickers:** {live_stickers} existing to delete, {len(backup.stickers)} to create in this part "
+            f"(slots: {guild.sticker_limit})"
+        )
+    elif backup.media_included:
+        summary_lines.append(
+            "**Emojis & stickers:** skipped (`include_media=False`; existing items untouched)"
+        )
+    else:
+        summary_lines.append("**Emojis & stickers:** not in this backup (existing items untouched)")
+
+    summary_lines.append(
+        "Matched roles/channels, @everyone and server settings are **overwritten** with backup values. "
+        "Member-specific overwrites are not in backups."
     )
+    lines.append("\n".join(summary_lines))
     return "\n\n".join(lines)
 
 
-class GuildRestorer:
-    """Applies one backup to one guild. Create a new instance per run."""
+def _normalize_partial_emoji(emoji: Any) -> tuple[int | None, str | None]:
+    if emoji is None:
+        return (None, None)
+    if isinstance(emoji, str):
+        return (None, emoji or None)
+    return (getattr(emoji, "id", None), getattr(emoji, "name", None))
+
+
+async def _read_asset_bytes(asset: discord.Asset | None) -> bytes | None:
+    if asset is None:
+        return None
+    try:
+        return await asset.read()
+    except (discord.DiscordException, aiohttp.ClientError, OSError):
+        return None
+
+
+class _BaseRestorer:
+    """Shared pacing, error handling, role ceiling, and emoji/sticker creation helpers."""
 
     def __init__(
         self,
         guild: discord.Guild,
-        backup: GuildBackup,
+        files: dict[str, bytes],
         *,
         me: discord.Member,
         invoker: discord.Member,
+        include_media: bool = True,
         pacer: Pacer | None = None,
     ) -> None:
         self.guild = guild
-        self.backup = backup
+        self.files = files
         self.me = me
         self.invoker = invoker
+        self.include_media = include_media
         self.pacer = pacer or Pacer()
         # Cancelling during a *global* rate limit sleep would leave discord.py's global
         # lock closed and hang the whole bot, so only abort while that lock is open.
         self.pacer.can_abort = lambda: guild._state.http._global_over.is_set()
         self.summary = RestoreSummary()
-        self.is_community = "COMMUNITY" in guild.features
-        self.roles: dict[str, discord.Role] = {}
-        self.channels: dict[str, discord.abc.GuildChannel] = {}
-        self._role_creation_blocked = False
-        self._channel_creation_blocked = False
+        self.has_enhanced_colors = "ENHANCED_ROLE_COLORS" in guild.features
+        self.has_role_icons = "ROLE_ICONS" in guild.features
         self._last_error: BaseException | None = None
+        self._emoji_creation_blocked = False
+        self._sticker_creation_blocked = False
 
     def stop(self) -> None:
         """Finish the request in flight, then make no further changes."""
         self.pacer.stopped = True
-
-    async def run(self) -> RestoreSummary:
-        self.summary.skipped.extend(
-            f"{item.kind} '{item.name}' (not in backup): {item.reason}"
-            for item in self.backup.skipped
-        )
-        for label, phase in (
-            ("roles", self._restore_roles),
-            ("role order", self._restore_role_order),
-            ("categories", lambda: self._restore_channels(self.backup.categories)),
-            ("channels", lambda: self._restore_channels(self.backup.channels)),
-            ("channel order", self._restore_channel_order),
-            ("settings", self._restore_settings),
-            ("assets", self._restore_assets),
-        ):
-            try:
-                await phase()
-            except RestoreStopped:
-                self.summary.failed.append("stopped early: cog unloaded. Run the restore again")
-                break
-            except RECOVERABLE as exc:
-                log.exception("Restore phase %r failed", label)
-                self.summary.failed.append(f"{label} phase: {describe_error(exc)}")
-        return self.summary
 
     async def _attempt(
         self, label: str, factory: Callable[[], Awaitable[T]], *, idempotent: bool = True
@@ -307,8 +444,6 @@ class GuildRestorer:
             log.warning("%s failed: %s", label, exc)
             self.summary.failed.append(f"{label}: {describe_error(exc)}")
             return False, None
-
-    # ----- roles -----------------------------------------------------------
 
     async def _live_roles(self) -> tuple[list[discord.Role], discord.Role]:
         """Fetch roles and the ceiling: only roles strictly below it may be changed."""
@@ -323,6 +458,160 @@ class GuildRestorer:
         if self.invoker.id != self.guild.owner_id:
             ceiling = min(ceiling, top(self.invoker))
         return live, ceiling
+
+    async def _create_emoji_item(
+        self,
+        item: EmojiItem,
+        roles: list[discord.Role],
+        *,
+        static_used: int,
+        animated_used: int,
+    ) -> tuple[discord.Emoji | None, int, int]:
+        label = f"emoji ':{item.name}:'"
+        limit = self.guild.emoji_limit
+        if item.animated and animated_used >= limit:
+            self.summary.skipped.append(f"{label}: animated emoji slot limit reached ({limit})")
+            return None, static_used, animated_used
+        if not item.animated and static_used >= limit:
+            self.summary.skipped.append(f"{label}: static emoji slot limit reached ({limit})")
+            return None, static_used, animated_used
+        if self._emoji_creation_blocked:
+            self.summary.skipped.append(f"{label}: emoji creation is rate limited; re-run later")
+            return None, static_used, animated_used
+
+        raw = self.files[item.asset]
+
+        async def create() -> discord.Emoji:
+            kwargs: dict[str, Any] = {"name": item.name, "image": raw, "reason": REASON}
+            if roles:
+                kwargs["roles"] = roles
+            try:
+                return await self.guild.create_custom_emoji(**kwargs)
+            except discord.RateLimited as exc:
+                if exc.retry_after > self.pacer.max_wait:
+                    self._emoji_creation_blocked = True
+                raise
+
+        ok, created = await self._attempt(label, create, idempotent=False)
+        if not ok and isinstance(self._last_error, Stalled):
+            self._emoji_creation_blocked = True
+        if ok and created is not None:
+            self.summary.created.append(label)
+            if item.animated:
+                animated_used += 1
+            else:
+                static_used += 1
+            return created, static_used, animated_used
+        return None, static_used, animated_used
+
+    async def _create_sticker_item(
+        self, item: StickerItem, *, used: int
+    ) -> tuple[discord.GuildSticker | None, int]:
+        label = f"sticker '{item.name}'"
+        limit = self.guild.sticker_limit
+        if used >= limit:
+            self.summary.skipped.append(f"{label}: sticker slot limit reached ({limit})")
+            return None, used
+        if item.format == "lottie" and not (
+            "PARTNERED" in self.guild.features or "VERIFIED" in self.guild.features
+        ):
+            self.summary.skipped.append(
+                f"{label}: Lottie stickers require a Partnered or Verified server"
+            )
+            return None, used
+        if self._sticker_creation_blocked:
+            self.summary.skipped.append(f"{label}: sticker creation is rate limited; re-run later")
+            return None, used
+
+        raw = self.files[item.asset]
+        ext = STICKER_FORMAT_TO_EXT[item.format]
+        filename = f"sticker.{ext}"
+
+        async def create() -> discord.GuildSticker:
+            # Build a fresh discord.File on each attempt because BytesIO is consumed on read.
+            file = discord.File(io.BytesIO(raw), filename=filename)
+            try:
+                return await self.guild.create_sticker(
+                    name=item.name,
+                    description=item.description,
+                    emoji=item.emoji,
+                    file=file,
+                    reason=REASON,
+                )
+            except discord.RateLimited as exc:
+                if exc.retry_after > self.pacer.max_wait:
+                    self._sticker_creation_blocked = True
+                raise
+
+        ok, created = await self._attempt(label, create, idempotent=False)
+        if not ok and isinstance(self._last_error, Stalled):
+            self._sticker_creation_blocked = True
+        if ok and created is not None:
+            self.summary.created.append(label)
+            return created, used + 1
+        return None, used
+
+
+class GuildRestorer(_BaseRestorer):
+    """Applies a primary backup (v2.0 .zip or legacy v1.0 .json) to one guild."""
+
+    def __init__(
+        self,
+        guild: discord.Guild,
+        archive: PrimaryBackup,
+        *,
+        me: discord.Member,
+        invoker: discord.Member,
+        include_media: bool = True,
+        pacer: Pacer | None = None,
+    ) -> None:
+        super().__init__(
+            guild, archive.files, me=me, invoker=invoker, include_media=include_media, pacer=pacer
+        )
+        self.archive = archive
+        self.backup: GuildBackup = archive.backup
+        self.is_community = "COMMUNITY" in guild.features
+        self.roles: dict[str, discord.Role] = {}
+        self.channels: dict[str, discord.abc.GuildChannel] = {}
+        self.emojis: dict[str, discord.Emoji] = {}
+        self.emojis_by_id: dict[int, discord.Emoji] = {}
+        self.emojis_by_name: dict[str, discord.Emoji] = {}
+        self._role_creation_blocked = False
+        self._channel_creation_blocked = False
+
+    async def run(self) -> RestoreSummary:
+        self.summary.skipped.extend(
+            f"{item.kind} '{item.name}' (not in backup): {item.reason}"
+            for item in self.backup.skipped
+        )
+        for label, phase in (
+            ("roles", self._restore_roles),
+            ("role order", self._restore_role_order),
+            ("emojis", self._restore_emojis),
+            ("stickers", self._restore_stickers),
+            ("categories", lambda: self._restore_channels(self.backup.categories)),
+            ("channels", lambda: self._restore_channels(self.backup.channels)),
+            ("channel order", self._restore_channel_order),
+            ("settings", self._restore_settings),
+            ("assets", self._restore_assets),
+        ):
+            try:
+                await phase()
+            except RestoreStopped:
+                self.summary.failed.append("stopped early: cog unloaded. Run the restore again")
+                break
+            except RECOVERABLE as exc:
+                log.exception("Restore phase %r failed", label)
+                self.summary.failed.append(f"{label} phase: {describe_error(exc)}")
+
+        if self.backup.total_parts > 1:
+            self.summary.next_step = (
+                f"Part 1 of {self.backup.total_parts} complete. Run /backup-restore with "
+                f"Part 2 of {self.backup.total_parts} next."
+            )
+        return self.summary
+
+    # ----- roles -----------------------------------------------------------
 
     async def _restore_roles(self) -> None:
         live, ceiling = await self._live_roles()
@@ -344,16 +633,38 @@ class GuildRestorer:
                 await self._create_role(item)
 
     async def _create_role(self, item: Role) -> None:
+        kwargs: dict[str, Any] = {
+            "name": item.name,
+            "permissions": discord.Permissions(int(item.permissions)),
+            "colour": discord.Colour(item.color),
+            "hoist": item.hoist,
+            "mentionable": item.mentionable,
+            "reason": REASON,
+        }
+        if item.secondary_color is not None:
+            if self.has_enhanced_colors:
+                kwargs["secondary_colour"] = discord.Colour(item.secondary_color)
+                if item.tertiary_color is not None:
+                    kwargs["tertiary_colour"] = discord.Colour(item.tertiary_color)
+            else:
+                self.summary.skipped.append(
+                    f"gradient on role '{item.name}': needs the ENHANCED_ROLE_COLORS feature"
+                )
+        if item.icon_unicode is not None or item.icon_asset is not None:
+            if self.has_role_icons:
+                kwargs["display_icon"] = (
+                    item.icon_unicode
+                    if item.icon_unicode is not None
+                    else self.files[cast(str, item.icon_asset)]
+                )
+            else:
+                self.summary.skipped.append(
+                    f"icon on role '{item.name}': needs the ROLE_ICONS feature (Boost Tier 2)"
+                )
+
         async def create() -> discord.Role:
             try:
-                return await self.guild.create_role(
-                    name=item.name,
-                    permissions=discord.Permissions(int(item.permissions)),
-                    colour=discord.Colour(item.color),
-                    hoist=item.hoist,
-                    mentionable=item.mentionable,
-                    reason=REASON,
-                )
+                return await self.guild.create_role(**kwargs)
             except discord.RateLimited as exc:
                 if exc.retry_after > self.pacer.max_wait:
                     self._role_creation_blocked = True
@@ -372,6 +683,7 @@ class GuildRestorer:
         changes: dict[str, Any] = {}
         if role.permissions.value != int(item.permissions):
             changes["permissions"] = discord.Permissions(int(item.permissions))
+
         if not item.is_default:  # @everyone only accepts permission changes
             if role.colour.value != item.color:
                 changes["colour"] = discord.Colour(item.color)
@@ -379,6 +691,31 @@ class GuildRestorer:
                 changes["hoist"] = item.hoist
             if role.mentionable != item.mentionable:
                 changes["mentionable"] = item.mentionable
+
+            if not self.archive.legacy_v1:
+                cur_sec_obj = getattr(role, "secondary_colour", None)
+                cur_ter_obj = getattr(role, "tertiary_colour", None)
+                cur_sec = cur_sec_obj.value if cur_sec_obj is not None else None
+                cur_ter = cur_ter_obj.value if cur_ter_obj is not None else None
+                if item.secondary_color != cur_sec or item.tertiary_color != cur_ter:
+                    if item.secondary_color is not None and not self.has_enhanced_colors:
+                        self.summary.skipped.append(
+                            f"gradient on {label}: needs the ENHANCED_ROLE_COLORS feature"
+                        )
+                    else:
+                        changes["colour"] = discord.Colour(item.color)
+                        changes["secondary_colour"] = (
+                            discord.Colour(item.secondary_color)
+                            if item.secondary_color is not None
+                            else None
+                        )
+                        changes["tertiary_colour"] = (
+                            discord.Colour(item.tertiary_color)
+                            if item.tertiary_color is not None
+                            else None
+                        )
+
+                await self._diff_role_icon(item, role, changes)
 
         if not changes:
             self.summary.skipped.append(f"{label}: already matches")
@@ -388,6 +725,29 @@ class GuildRestorer:
             ok, _ = await self._attempt(label, lambda: role.edit(**changes, reason=REASON))
             if ok:
                 self.summary.updated.append(f"{label}: {', '.join(changes)}")
+
+    async def _diff_role_icon(
+        self, item: Role, role: discord.Role, changes: dict[str, Any]
+    ) -> None:
+        label = f"icon on role '{item.name}'"
+        cur_unicode = getattr(role, "unicode_emoji", None)
+        cur_icon = getattr(role, "icon", None)
+        if item.icon_unicode is not None:
+            if not self.has_role_icons:
+                self.summary.skipped.append(f"{label}: needs the ROLE_ICONS feature (Boost Tier 2)")
+            elif cur_unicode != item.icon_unicode or cur_icon is not None:
+                changes["display_icon"] = item.icon_unicode
+        elif item.icon_asset is not None:
+            if not self.has_role_icons:
+                self.summary.skipped.append(f"{label}: needs the ROLE_ICONS feature (Boost Tier 2)")
+            else:
+                desired = self.files[item.icon_asset]
+                if cur_unicode is not None or await _read_asset_bytes(cur_icon) != desired:
+                    changes["display_icon"] = desired
+        elif self.backup.total_parts == 1 and self.has_role_icons:
+            # Clear existing icon only on single-part backups (on multi-part backups it may be in Part 2+).
+            if cur_unicode is not None or cur_icon is not None:
+                changes["display_icon"] = None
 
     async def _restore_role_order(self) -> None:
         """Reorder restored roles among the slots they already occupy."""
@@ -411,7 +771,105 @@ class GuildRestorer:
         if ok:
             self.summary.updated.append("role order")
 
-    # ----- channels --------------------------------------------------------
+    # ----- emojis & stickers -----------------------------------------------
+
+    def _index_emoji(self, emoji: discord.Emoji, ref: str | None = None) -> None:
+        if ref is not None:
+            self.emojis[ref] = emoji
+        self.emojis_by_id[emoji.id] = emoji
+        self.emojis_by_name.setdefault(emoji.name, emoji)
+
+    async def _restore_emojis(self) -> None:
+        if not self.backup.media_included or not self.include_media:
+            for existing in self.guild.emojis:
+                self._index_emoji(existing)
+            if self.backup.media_included and not self.include_media:
+                self.summary.skipped.append("emojis: skipped (include_media=False)")
+            return
+
+        live = list(await self.pacer.call(self.guild.fetch_emojis, idempotent=True))
+        for existing in live:
+            if existing.managed:
+                self.summary.skipped.append(
+                    f"existing emoji ':{existing.name}:': integration-managed; kept"
+                )
+                self._index_emoji(existing)
+                continue
+            ok, _ = await self._attempt(
+                f"delete emoji ':{existing.name}:'",
+                lambda e=existing: e.delete(reason=REASON),
+                idempotent=True,
+            )
+            if ok:
+                self.summary.deleted.append(f"emoji ':{existing.name}:'")
+
+        # Count surviving non-managed emojis in case any deletion failed.
+        live_after = list(await self.pacer.call(self.guild.fetch_emojis, idempotent=True))
+        static_used = sum(1 for e in live_after if not e.managed and not e.animated)
+        animated_used = sum(1 for e in live_after if not e.managed and e.animated)
+
+        for item in self.backup.emojis:
+            roles = [self.roles[r] for r in item.role_refs if r in self.roles]
+            created, static_used, animated_used = await self._create_emoji_item(
+                item, roles, static_used=static_used, animated_used=animated_used
+            )
+            if created is not None:
+                self._index_emoji(created, item.ref)
+
+    async def _restore_stickers(self) -> None:
+        if not self.backup.media_included or not self.include_media:
+            if self.backup.media_included and not self.include_media:
+                self.summary.skipped.append("stickers: skipped (include_media=False)")
+            return
+
+        live = list(await self.pacer.call(self.guild.fetch_stickers, idempotent=True))
+        for existing in live:
+            ok, _ = await self._attempt(
+                f"delete sticker '{existing.name}'",
+                lambda s=existing: s.delete(reason=REASON),
+                idempotent=True,
+            )
+            if ok:
+                self.summary.deleted.append(f"sticker '{existing.name}'")
+
+        live_after = list(await self.pacer.call(self.guild.fetch_stickers, idempotent=True))
+        used = len(live_after)
+        for item in self.backup.stickers:
+            _, used = await self._create_sticker_item(item, used=used)
+
+    # ----- channels & forum settings ---------------------------------------
+
+    def _resolve_emoji_ref(self, ref: EmojiRef | None, context_label: str) -> Any:
+        if ref is None:
+            return None
+        if ref.kind == "unicode":
+            return ref.unicode
+        found: discord.Emoji | None = None
+        if ref.emoji_ref is not None:
+            found = self.emojis.get(ref.emoji_ref)
+        if found is None and ref.emoji_id is not None:
+            found = self.emojis_by_id.get(int(ref.emoji_id))
+        if found is None and ref.emoji_name is not None:
+            found = self.emojis_by_name.get(ref.emoji_name)
+        if found is not None:
+            return discord.PartialEmoji(name=found.name, id=found.id, animated=found.animated)
+        if self.backup.total_parts > 1 and ref.emoji_ref is not None:
+            self.summary.skipped.append(
+                f"{context_label}: custom emoji will be linked when its media part is restored"
+            )
+        else:
+            self.summary.skipped.append(
+                f"{context_label}: custom emoji unavailable in this server"
+            )
+        return None
+
+    def _build_forum_tags(self, item: Channel) -> list[discord.ForumTag]:
+        assert item.forum_settings is not None
+        tags: list[discord.ForumTag] = []
+        for tag in item.forum_settings.available_tags:
+            emoji = self._resolve_emoji_ref(tag.emoji, f"tag '{tag.name}' on '{item.name}'")
+            tags.append(discord.ForumTag(name=tag.name, moderated=tag.moderated, emoji=emoji))
+        return tags
 
     async def _restore_channels(self, items: list[Channel]) -> None:
         live = await self.pacer.call(self.guild.fetch_channels, idempotent=True)
@@ -493,7 +951,30 @@ class GuildRestorer:
                 attrs.pop("slowmode_delay", None)
             return lambda: self.guild.create_text_channel(**base, **attrs, news=kind == "news")
         if kind in {"forum", "media"}:
-            return lambda: self.guild.create_forum(**base, **attrs, media=kind == "media")
+            forum_kwargs: dict[str, Any] = {}
+            if item.forum_settings is not None:
+                fs = item.forum_settings
+                tags = self._build_forum_tags(item)
+                if tags:
+                    forum_kwargs["available_tags"] = tags
+                reaction = self._resolve_emoji_ref(
+                    fs.default_reaction_emoji, f"default reaction on '{item.name}'"
+                )
+                if reaction is not None:
+                    forum_kwargs["default_reaction_emoji"] = reaction
+                if fs.default_sort_order is not None:
+                    forum_kwargs["default_sort_order"] = discord.ForumOrderType[
+                        fs.default_sort_order
+                    ]
+                if kind == "forum" and fs.default_layout is not None:
+                    forum_kwargs["default_layout"] = discord.ForumLayoutType[fs.default_layout]
+                if fs.default_thread_slowmode_delay:
+                    forum_kwargs["default_thread_slowmode_delay"] = fs.default_thread_slowmode_delay
+                if fs.default_auto_archive_duration is not None:
+                    forum_kwargs["default_auto_archive_duration"] = fs.default_auto_archive_duration
+            return lambda: self.guild.create_forum(
+                **base, **attrs, **forum_kwargs, media=kind == "media"
+            )
         attrs.pop("slowmode_delay", None)  # applied by the follow-up sync
         if kind == "voice":
             return lambda: self.guild.create_voice_channel(**base, **attrs)
@@ -545,7 +1026,7 @@ class GuildRestorer:
         *,
         is_new: bool,
     ) -> None:
-        """Edit only what differs from the backup."""
+        """Edit only what differs from the backup (and recreate forum tags from scratch)."""
         kind = channel.type.name
         changes: dict[str, Any] = {}
         for key, value in self._attributes(item, kind).items():
@@ -567,20 +1048,110 @@ class GuildRestorer:
         if bits(merged.values()) != bits(current_overwrites.items()):
             changes["overwrites"] = dict(merged.values())
 
+        replaced_tag_names: list[str] = []
+        needs_raw_media_flag: bool | None = None
+        if item.forum_settings is not None:
+            if kind in {"forum", "media"}:
+                fs = item.forum_settings
+                flags = getattr(channel, "flags", None)
+                cur_require_tag = bool(getattr(flags, "require_tag", False))
+                cur_hide_dl = bool(getattr(flags, "hide_media_download_options", False))
+
+                target_require_tag = fs.require_tag
+                if target_require_tag and not fs.available_tags:
+                    target_require_tag = False
+                    self.summary.skipped.append(
+                        f"require_tag on '{item.name}': cannot require tags when no tags exist"
+                    )
+
+                if not is_new:
+                    existing_tags = list(getattr(channel, "available_tags", ()))
+                    new_tags = self._build_forum_tags(item)
+                    if existing_tags or new_tags:
+                        # Passing fresh ForumTag objects (without IDs) deletes old tags and
+                        # creates all backup tags from scratch in one atomic PATCH.
+                        changes["available_tags"] = new_tags
+                        replaced_tag_names = [t.name for t in existing_tags]
+
+                    desired_reaction = self._resolve_emoji_ref(
+                        fs.default_reaction_emoji, f"default reaction on '{item.name}'"
+                    )
+                    if _normalize_partial_emoji(
+                        getattr(channel, "default_reaction_emoji", None)
+                    ) != _normalize_partial_emoji(desired_reaction):
+                        changes["default_reaction_emoji"] = desired_reaction
+
+                    desired_sort = (
+                        discord.ForumOrderType[fs.default_sort_order]
+                        if fs.default_sort_order is not None
+                        else None
+                    )
+                    if getattr(channel, "default_sort_order", None) != desired_sort:
+                        changes["default_sort_order"] = desired_sort
+
+                    if kind == "forum" and fs.default_layout is not None:
+                        desired_layout = discord.ForumLayoutType[fs.default_layout]
+                        if getattr(channel, "default_layout", None) != desired_layout:
+                            changes["default_layout"] = desired_layout
+
+                    cur_thread_slowmode = (
+                        getattr(channel, "default_thread_slowmode_delay", 0) or 0
+                    )
+                    if cur_thread_slowmode != fs.default_thread_slowmode_delay:
+                        changes["default_thread_slowmode_delay"] = fs.default_thread_slowmode_delay
+
+                    if (
+                        fs.default_auto_archive_duration is not None
+                        and getattr(channel, "default_auto_archive_duration", None)
+                        != fs.default_auto_archive_duration
+                    ):
+                        changes["default_auto_archive_duration"] = fs.default_auto_archive_duration
+
+                if cur_require_tag != target_require_tag:
+                    changes["require_tag"] = target_require_tag
+
+                if kind == "media" and cur_hide_dl != fs.hide_media_download_options:
+                    edit_params = inspect.signature(cast(Any, channel).edit).parameters
+                    if "hide_media_download_options" in edit_params:
+                        changes["hide_media_download_options"] = fs.hide_media_download_options
+                    else:
+                        needs_raw_media_flag = fs.hide_media_download_options
+            else:
+                self.summary.skipped.append(
+                    f"forum tags/defaults of '{item.name}': skipped (downgraded to {kind})"
+                )
+
         if item.type == "stage_voice" and item.topic:
             self.summary.skipped.append(f"topic of '{item.name}': set it when starting the stage")
 
         label = f"{kind} '{item.name}'"
-        if not changes:
-            if not is_new:
-                self.summary.skipped.append(f"{label}: already matches")
-            return
-        ok, edited = await self._attempt(label, lambda: cast(Any, channel).edit(**changes, reason=REASON))
-        if ok:
-            if edited is not None:
-                self.channels[item.ref] = edited
-            if not is_new:
-                self.summary.updated.append(f"{label}: {', '.join(changes)}")
+        if changes:
+            ok, edited = await self._attempt(
+                label, lambda: cast(Any, channel).edit(**changes, reason=REASON)
+            )
+            if ok:
+                if edited is not None:
+                    channel = edited
+                    self.channels[item.ref] = edited
+                for old_name in replaced_tag_names:
+                    self.summary.deleted.append(f"forum tag '{old_name}' on '{item.name}'")
+                if not is_new:
+                    self.summary.updated.append(f"{label}: {', '.join(changes)}")
+        elif not is_new and needs_raw_media_flag is None:
+            self.summary.skipped.append(f"{label}: already matches")
+
+        if needs_raw_media_flag is not None:
+            flags_obj = getattr(channel, "flags", None)
+            new_flags = discord.ChannelFlags._from_value(flags_obj.value if flags_obj else 0)
+            new_flags.hide_media_download_options = needs_raw_media_flag
+            ok, _ = await self._attempt(
+                f"{label} media flags",
+                lambda: self.guild._state.http.edit_channel(
+                    channel.id, flags=new_flags.value, reason=REASON
+                ),
+            )
+            if ok and not is_new:
+                self.summary.updated.append(f"{label}: hide_media_download_options")
 
     async def _restore_channel_order(self) -> None:
         payload: list[Any] = [
@@ -643,11 +1214,11 @@ class GuildRestorer:
 
     async def _restore_assets(self) -> None:
         assets = self.backup.assets
-        for key, data, mime, required in (
-            ("icon", assets.icon_base64, assets.icon_mime, None),
-            ("banner", assets.banner_base64, assets.banner_mime, "BANNER"),
+        for key, path, mime, required in (
+            ("icon", assets.icon_asset, assets.icon_mime, None),
+            ("banner", assets.banner_asset, assets.banner_mime, "BANNER"),
         ):
-            if data is None:
+            if path is None:
                 self.summary.skipped.append(f"{key}: not in backup")
                 continue
             if mime == "image/gif":
@@ -655,17 +1226,237 @@ class GuildRestorer:
             if required and required not in self.guild.features:
                 self.summary.skipped.append(f"{key}: needs the {required} feature (boost level)")
                 continue
-            image = decode_image(data, key)
-            if await self._current_asset(key) == image:
+            image = self.files[path]
+            if await _read_asset_bytes(getattr(self.guild, key)) == image:
                 self.summary.skipped.append(f"{key}: already matches")
             else:
                 await self._edit_guild(key, **{key: image})
 
-    async def _current_asset(self, key: str) -> bytes | None:
-        asset: discord.Asset | None = getattr(self.guild, key)
-        if asset is None:
-            return None
-        try:
-            return await asset.read()
-        except (discord.DiscordException, aiohttp.ClientError, OSError):
-            return None  # unreadable: upload the backup's copy
+
+class MediaPartRestorer(_BaseRestorer):
+    """Applies a continuation media pack (part 2..N). Never deletes existing items."""
+
+    def __init__(
+        self,
+        guild: discord.Guild,
+        archive: MediaPartBackup,
+        *,
+        me: discord.Member,
+        invoker: discord.Member,
+        include_media: bool = True,
+        pacer: Pacer | None = None,
+    ) -> None:
+        super().__init__(
+            guild, archive.files, me=me, invoker=invoker, include_media=include_media, pacer=pacer
+        )
+        self.part: MediaPart = archive.part
+        self.emojis_by_ref: dict[str, discord.Emoji] = {}
+
+    async def run(self) -> RestoreSummary:
+        self.summary.skipped.extend(
+            f"{item.kind} '{item.name}' (not in part): {item.reason}"
+            for item in self.part.skipped
+        )
+        for label, phase in (
+            ("role icons", self._restore_role_icons),
+            ("emojis", self._restore_emojis),
+            ("stickers", self._restore_stickers),
+            ("forum emoji links", self._restore_deferred_forum_emojis),
+        ):
+            try:
+                await phase()
+            except RestoreStopped:
+                self.summary.failed.append("stopped early: cog unloaded. Run the restore again")
+                break
+            except RECOVERABLE as exc:
+                log.exception("Media part phase %r failed", label)
+                self.summary.failed.append(f"{label} phase: {describe_error(exc)}")
+
+        if self.part.part < self.part.total_parts:
+            self.summary.next_step = (
+                f"Part {self.part.part} of {self.part.total_parts} complete. Run /backup-restore "
+                f"with Part {self.part.part + 1} of {self.part.total_parts} next."
+            )
+        return self.summary
+
+    async def _restore_role_icons(self) -> None:
+        if not self.part.role_icons:
+            return
+        if not self.has_role_icons:
+            self.summary.skipped.append(
+                f"{len(self.part.role_icons)} overflow role icon(s): "
+                "needs the ROLE_ICONS feature (Boost Tier 2)"
+            )
+            return
+        live, ceiling = await self._live_roles()
+        by_key: dict[tuple[str, bool], list[discord.Role]] = {}
+        for role in sorted(live, reverse=True):
+            if not role.is_default():
+                by_key.setdefault((role.name, role.managed), []).append(role)
+        for item in self.part.role_icons:
+            await self._apply_deferred_role_icon(item, by_key, ceiling)
+
+    async def _apply_deferred_role_icon(
+        self,
+        item: DeferredRoleIcon,
+        by_key: dict[tuple[str, bool], list[discord.Role]],
+        ceiling: discord.Role,
+    ) -> None:
+        label = f"role icon '{item.role_name}'"
+        pool = by_key.get((item.role_name, item.is_managed))
+        if not pool:
+            self.summary.skipped.append(f"{label}: matching role not found")
+            return
+        role = pool.pop(0)
+        if role >= ceiling:
+            self.summary.skipped.append(f"{label}: at or above the bot's or your highest role")
+            return
+        desired = self.files[item.asset]
+        if (
+            getattr(role, "unicode_emoji", None) is None
+            and await _read_asset_bytes(getattr(role, "icon", None)) == desired
+        ):
+            self.summary.skipped.append(f"{label}: already matches")
+            return
+        ok, _ = await self._attempt(
+            label, lambda: role.edit(display_icon=desired, reason=REASON)
+        )
+        if ok:
+            self.summary.updated.append(label)
+
+    async def _restore_emojis(self) -> None:
+        if not self.part.emojis:
+            return
+        if not self.include_media:
+            self.summary.skipped.append("emojis: skipped (include_media=False)")
+            return
+
+        live_roles = list(await self.pacer.call(self.guild.fetch_roles, idempotent=True))
+        role_by_name: dict[str, discord.Role] = {
+            r.name: r for r in sorted(live_roles, reverse=True) if not r.is_default()
+        }
+        live_emojis = list(await self.pacer.call(self.guild.fetch_emojis, idempotent=True))
+        existing_by_name = {e.name: e for e in live_emojis if not e.managed}
+        static_used = sum(1 for e in live_emojis if not e.managed and not e.animated)
+        animated_used = sum(1 for e in live_emojis if not e.managed and e.animated)
+
+        for item in self.part.emojis:
+            if existing := existing_by_name.get(item.name):
+                self.emojis_by_ref[item.ref] = existing
+                self.summary.skipped.append(f"emoji ':{item.name}:': already exists")
+                continue
+            roles = [role_by_name[n] for n in item.role_names if n in role_by_name]
+            created, static_used, animated_used = await self._create_emoji_item(
+                item, roles, static_used=static_used, animated_used=animated_used
+            )
+            if created is not None:
+                self.emojis_by_ref[item.ref] = created
+                existing_by_name[created.name] = created
+
+    async def _restore_stickers(self) -> None:
+        if not self.part.stickers:
+            return
+        if not self.include_media:
+            self.summary.skipped.append("stickers: skipped (include_media=False)")
+            return
+
+        live_stickers = list(await self.pacer.call(self.guild.fetch_stickers, idempotent=True))
+        existing_names = {s.name for s in live_stickers}
+        used = len(live_stickers)
+        for item in self.part.stickers:
+            if item.name in existing_names:
+                self.summary.skipped.append(f"sticker '{item.name}': already exists")
+                continue
+            created, used = await self._create_sticker_item(item, used=used)
+            if created is not None:
+                existing_names.add(created.name)
+
+    async def _restore_deferred_forum_emojis(self) -> None:
+        if not self.part.deferred_forum_emojis:
+            return
+        if not self.include_media:
+            return
+
+        live_channels = list(await self.pacer.call(self.guild.fetch_channels, idempotent=True))
+        cat_name_by_id = {c.id: c.name for c in live_channels if c.type.name == "category"}
+        channel_by_key: dict[tuple[str, str, str | None], discord.abc.GuildChannel] = {}
+        for ch in live_channels:
+            if ch.type.name in ("forum", "media"):
+                cat_name = cat_name_by_id.get(getattr(ch, "category_id", None))
+                channel_by_key[(ch.name, ch.type.name, cat_name)] = ch
+
+        grouped: dict[tuple[str, str, str | None], list[DeferredForumEmoji]] = {}
+        for link in self.part.deferred_forum_emojis:
+            grouped.setdefault(
+                (link.channel_name, link.channel_type, link.category_name), []
+            ).append(link)
+
+        for key, links in grouped.items():
+            channel = channel_by_key.get(key)
+            if channel is None:
+                self.summary.skipped.append(
+                    f"forum emoji links on '{key[0]}': channel not found"
+                )
+                continue
+            changes: dict[str, Any] = {}
+            tags = list(getattr(channel, "available_tags", ()))
+            tags_modified = False
+
+            for link in links:
+                emoji = self.emojis_by_ref.get(link.emoji_ref)
+                if emoji is None:
+                    self.summary.skipped.append(
+                        f"forum emoji ':{link.emoji_name}:' on '{key[0]}': emoji was not created"
+                    )
+                    continue
+                partial = discord.PartialEmoji(
+                    name=emoji.name, id=emoji.id, animated=emoji.animated
+                )
+                if link.target == "default_reaction":
+                    changes["default_reaction_emoji"] = partial
+                elif link.target == "tag":
+                    matched = False
+                    for idx, tag in enumerate(tags):
+                        if tag.name == link.tag_name:
+                            updated_tag = discord.ForumTag(
+                                name=tag.name, moderated=tag.moderated, emoji=partial
+                            )
+                            if getattr(tag, "id", 0):
+                                updated_tag.id = tag.id
+                            tags[idx] = updated_tag
+                            tags_modified = True
+                            matched = True
+                            break
+                    if not matched:
+                        self.summary.skipped.append(
+                            f"tag '{link.tag_name}' on '{key[0]}': tag not found"
+                        )
+
+            if tags_modified:
+                changes["available_tags"] = tags
+            if changes:
+                ok, _ = await self._attempt(
+                    f"forum emoji links on '{key[0]}'",
+                    lambda c=channel, ch=changes: cast(Any, c).edit(**ch, reason=REASON),
+                )
+                if ok:
+                    self.summary.updated.append(f"forum emoji links on '{key[0]}'")
+
+
+def create_restorer(
+    guild: discord.Guild,
+    archive: BackupArchive,
+    *,
+    me: discord.Member,
+    invoker: discord.Member,
+    include_media: bool = True,
+    pacer: Pacer | None = None,
+) -> GuildRestorer | MediaPartRestorer:
+    """Create the appropriate restorer for a primary backup or continuation media part."""
+    if isinstance(archive, MediaPartBackup):
+        return MediaPartRestorer(
+            guild, archive, me=me, invoker=invoker, include_media=include_media, pacer=pacer
+        )
+    return GuildRestorer(
+        guild, archive, me=me, invoker=invoker, include_media=include_media, pacer=pacer
+    )
