@@ -1,0 +1,6 @@
+{
+  "author": ["KristiyanDinev"],
+  "short": "Server-structure backup and restore.",
+  "description": "A Red-DiscordBot cog repository containing ServerBackup.",
+  "install_msg": "Thanks for adding the repo. Install with [p]cog install <repo name> serverbackup"
+}
