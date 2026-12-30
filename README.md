@@ -45,12 +45,12 @@ Replace `[p]` with your bot's prefix.
    [p]cog install serverbackup serverbackup
    [p]load serverbackup
    ```
-4. *(Recommended)* Enable and sync slash commands:
+4. *(Recommended)* Enable and sync slash commands (note: `serverbackup` is lowercase/case-sensitive):
    ```text
-   [p]slash enablecog ServerBackup
+   [p]slash enablecog serverbackup
    [p]slash sync
    ```
-   > **Tip:** To sync immediately in a single server instead of waiting for global sync, run `[p]slash sync <server_id>`.
+   > **Tip:** Verify both commands are enabled (`+` in green) with `[p]slash list`. To sync immediately in a single server instead of waiting for global sync, run `[p]slash sync <server_id>` (you may need to reload your Discord client afterward).
 
 ---
 
